@@ -25,25 +25,69 @@ window.tpsVoucherTemplateRows = [];
 function voucherTemplateImage(t) {
   return t?.template_data?.dataUrl || '';
 }
-async function loadPublicVoucherTemplates() {
-  const box=document.getElementById('publicVoucherTemplates');
-  if(!box||!window.TPS_API?.rpc) return;
-  try{
-    const raw=await window.TPS_API.rpc('get_public_voucher_templates');
-    const rows=Array.isArray(raw)?raw:(Array.isArray(raw?.data)?raw.data:[]);
-    window.tpsVoucherTemplateRows=rows;
-    if(!rows.length){box.innerHTML='<p>Noch keine Gutschein-Designs verfügbar.</p>';return}
-    box.innerHTML=rows.map(t=>{
-      const img=voucherTemplateImage(t);
-      return '<button type="button" class="public-voucher-template" data-voucher-template="'+escapeHtml(t.id)+'">'+(img?'<img src="'+img+'" alt="'+escapeHtml(t.name)+'">':'')+'<strong>'+escapeHtml(t.name)+'</strong></button>';
-    }).join('');
-    box.querySelectorAll('[data-voucher-template]').forEach(btn=>btn.addEventListener('click',()=>{
-      window.tpsSelectedVoucherTemplate=btn.dataset.voucherTemplate;
-      box.querySelectorAll('.public-voucher-template').forEach(x=>x.classList.toggle('active',x===btn));
-      const buy=document.getElementById('publicVoucherBuyTest');
-      if(buy) buy.disabled=!tpsTestUnlocked;
-    }));
-  }catch(e){box.innerHTML='<p>Gutschein-Designs konnten gerade nicht geladen werden.</p>'}
+let voucherCatalogLoad = null;
+const voucherDesignLoads = new Map();
+let voucherPurchasePending = false;
+function voucherRpc(name, body = {}) {
+  let timer;
+  return Promise.race([
+    window.TPS_API.rpc(name, body),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Die Verbindung dauert zu lange. Bitte erneut versuchen.')), 15000); })
+  ]).finally(() => clearTimeout(timer));
+}
+function loadVoucherDesign(row) {
+  if (row.template_data) return Promise.resolve(row);
+  if (!voucherDesignLoads.has(row.id)) {
+    const request = voucherRpc('get_public_voucher_template', { p_template_id: row.id })
+      .then(detail => {
+        if (!detail?.template_data) throw new Error('Dieses Design ist nicht mehr verfügbar.');
+        Object.assign(row, detail);
+        return row;
+      }).catch(error => { voucherDesignLoads.delete(row.id); throw error; });
+    voucherDesignLoads.set(row.id, request);
+  }
+  return voucherDesignLoads.get(row.id);
+}
+function loadPublicVoucherTemplates() {
+  const box = document.getElementById('publicVoucherTemplates');
+  if (!box || !window.TPS_API?.rpc) return;
+  if (voucherCatalogLoad) return voucherCatalogLoad;
+  voucherCatalogLoad = (async () => {
+    try {
+      const raw = await voucherRpc('get_public_voucher_catalog');
+      const rows = Array.isArray(raw) ? raw : [];
+      window.tpsVoucherTemplateRows = rows;
+      if (!rows.length) { box.innerHTML = '<p>Noch keine Gutschein-Designs verfügbar.</p>'; return; }
+      box.innerHTML = rows.map(t => '<button type="button" class="public-voucher-template" data-voucher-template="' + escapeHtml(t.id) + '"><strong>' + escapeHtml(t.name) + '</strong><span class="voucher-design-note">Vorschau wird geladen …</span></button>').join('');
+      const buttons = [...box.querySelectorAll('[data-voucher-template]')];
+      buttons.forEach(button => button.addEventListener('click', () => {
+        window.tpsSelectedVoucherTemplate = button.dataset.voucherTemplate;
+        buttons.forEach(x => x.classList.toggle('active', x === button));
+        document.getElementById('publicVoucherStatus').textContent = tpsTestUnlocked
+          ? 'Design ausgewählt. Du kannst jetzt den Testgutschein erstellen.'
+          : 'Zum Testen zuerst den Testzugang unten auf der Seite freischalten.';
+      }));
+      // Load one design at a time instead of aggregating all full-size images in the database.
+      for (const row of rows) {
+        const button = buttons.find(x => x.dataset.voucherTemplate === row.id);
+        try {
+          await loadVoucherDesign(row);
+          const img = document.createElement('img');
+          img.src = voucherTemplateImage(row);
+          img.alt = row.name;
+          button.prepend(img);
+          button.querySelector('.voucher-design-note')?.remove();
+        } catch (error) {
+          button.querySelector('.voucher-design-note').textContent = 'Vorschau nicht geladen. Beim Testkauf wird erneut versucht.';
+        }
+      }
+    } catch (error) {
+      voucherCatalogLoad = null;
+      box.innerHTML = '<p>Gutschein-Designs konnten gerade nicht geladen werden.</p><button type="button" class="btn secondary" id="retryVoucherDesigns">Erneut laden</button>';
+      box.querySelector('#retryVoucherDesigns').addEventListener('click', loadPublicVoucherTemplates);
+    }
+  })();
+  return voucherCatalogLoad;
 }
 function voucherDateDE(v){if(!v)return '—';return new Date(v+'T12:00:00').toLocaleDateString('de-DE')}
 async function createHomepageTestVoucher(){
@@ -51,18 +95,25 @@ async function createHomepageTestVoucher(){
   if(!tpsTestUnlocked){document.getElementById('testUnlockBox')?.scrollIntoView({behavior:'smooth'});return}
   const value=Number(document.getElementById('publicVoucherValue')?.value||0);
   if(!window.tpsSelectedVoucherTemplate){status.textContent='Bitte zuerst ein Design auswählen.';return}
-  if(value<=0){status.textContent='Bitte einen Wunschbetrag eingeben.';return}
-  btn.disabled=true; status.textContent='Testzahlung wird durchgeführt …';
+  if(!Number.isFinite(value)||value<=0||value>1000){status.textContent='Bitte einen Wunschbetrag zwischen 0,01 € und 1.000 € eingeben.';return}
+  if(voucherPurchasePending) return;
+  voucherPurchasePending=true;
+  const selectedTemplateId=window.tpsSelectedVoucherTemplate;
+  btn.disabled=true; status.textContent='Gutschein-Design wird vorbereitet …';
   try{
+    const selectedRow=window.tpsVoucherTemplateRows.find(x=>x.id===selectedTemplateId);
+    if(!selectedRow) throw new Error('Bitte das Design erneut auswählen.');
+    await loadVoucherDesign(selectedRow);
+    status.textContent='Testzahlung wird durchgeführt …';
     const v=await window.TPS_API.rpc('create_test_voucher_purchase',{
-      p_value:value,p_template_id:window.tpsSelectedVoucherTemplate,
+      p_value:value,p_template_id:selectedTemplateId,
       p_buyer_name:document.getElementById('publicVoucherBuyer')?.value||null,
       p_buyer_email:document.getElementById('publicVoucherEmail')?.value||null,
       p_recipient_name:document.getElementById('publicVoucherRecipient')?.value||null,
       p_message:document.getElementById('publicVoucherMessage')?.value||null,p_service:null
     });
     status.textContent='Testzahlung erfolgreich – es wurde kein echtes Geld abgebucht.';
-    const template=window.tpsVoucherTemplateRows.find(x=>x.id===window.tpsSelectedVoucherTemplate)?.template_data||{};
+    const template=selectedRow.template_data||{};
     const at=(x,y)=>'left:'+Number(x||0)+'%;top:'+Number(y||0)+'%;';
     const width=Number(template.width||1580),height=Number(template.height||1000);
     const bg=template.dataUrl||'';
@@ -79,7 +130,7 @@ async function createHomepageTestVoucher(){
       '<b>'+escapeHtml(v.code)+'</b><span>'+service+' · gültig bis '+voucherDateDE(v.valid_until)+'</span><button class="btn secondary" type="button" onclick="window.print()">Gutschein als PDF / Drucken</button></div>';
     if(window.QRCode) new QRCode(document.getElementById('publicVoucherQr'),{text:'TEAM-PONY-VOUCHER:'+v.code,width:240,height:240,correctLevel:QRCode.CorrectLevel.H});
   }catch(e){status.textContent='Testkauf fehlgeschlagen: '+(e?.message||e)}
-  finally{btn.disabled=!tpsTestUnlocked||!window.tpsSelectedVoucherTemplate}
+  finally{voucherPurchasePending=false;btn.disabled=!tpsTestUnlocked}
 }
 document.getElementById('publicVoucherBuyTest')?.addEventListener('click',createHomepageTestVoucher);
 window.addEventListener('tps-site-ready',loadPublicVoucherTemplates);
@@ -99,10 +150,10 @@ const form = document.getElementById('inquiryForm');
     ? 'Testmodus freigeschaltet – Testanfragen werden deutlich als TEST markiert.'
     : 'Anfrageformular ist gesperrt.';
   const voucherBuy = document.getElementById('publicVoucherBuyTest');
-  if (voucherBuy) voucherBuy.disabled = !tpsTestUnlocked || !window.tpsSelectedVoucherTemplate;
+  if (voucherBuy) voucherBuy.disabled = !tpsTestUnlocked || voucherPurchasePending;
   const voucherStatus = document.getElementById('publicVoucherStatus');
   if (voucherStatus) voucherStatus.textContent = tpsTestUnlocked
-    ? 'Testmodus freigeschaltet. Es wird kein echtes Geld abgebucht.'
+    ? 'Testmodus freigeschaltet. Bitte zuerst ein Design auswählen. Es wird kein echtes Geld abgebucht.'
     : 'Zum Testen zuerst den Testzugang unten auf der Seite freischalten.';
 }
 
